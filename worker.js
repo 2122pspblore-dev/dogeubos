@@ -1,3 +1,14 @@
+function withNoStore(response) {
+  const headers = new Headers(response.headers);
+  headers.set("Cache-Control", "no-store");
+  headers.set("Pragma", "no-cache");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
+}
+
 const DOGE_AI_MODEL = "@cf/zai-org/glm-4.7-flash";
 const DOGE_AI_RATE_LIMIT = new Map();
 const DOGE_AI_ALLOWED_ACTIONS = new Set([
@@ -90,12 +101,24 @@ Return ONLY a valid JSON object with this exact shape: {"reply":"your user-facin
         : typeof result?.choices?.[0]?.message?.content === "string"
           ? result.choices[0].message.content
           : "";
-    let result = await env.AI.run(DOGE_AI_MODEL, {
-      messages: [{ role: "system", content: systemPrompt }, ...messages],
-      max_tokens: 800,
-      temperature: 0.25
-    });
-    let modelText = readModelText(result);
+    let result;
+    let modelText = "";
+    // Retry one transient provider failure or empty model response. Keep the
+    // retry bounded so a single request cannot fan out into repeated billing.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        result = await env.AI.run(DOGE_AI_MODEL, {
+          messages: [{ role: "system", content: systemPrompt }, ...messages],
+          max_tokens: 800,
+          temperature: 0.25
+        });
+        modelText = readModelText(result);
+        if (modelText.trim()) break;
+      } catch (error) {
+        if (attempt === 1) throw error;
+      }
+      if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 250));
+    }
 
     // GLM occasionally emits its old unsupported-command fallback instead of
     // answering. Retry exactly once with an explicit correction, without
@@ -150,7 +173,7 @@ export default {
     const requestUrl = new URL(request.url);
 
     if (requestUrl.pathname === "/api/doge-ai") {
-      return handleDogeAi(request, env);
+      return withNoStore(await handleDogeAi(request, env));
     }
 
     if (requestUrl.pathname === "/api" || requestUrl.pathname.startsWith("/api/")) {
@@ -187,7 +210,7 @@ export default {
       }
 
       try {
-        return await fetch(new Request(upstreamUrl, init));
+        return withNoStore(await fetch(new Request(upstreamUrl, init)));
       } catch {
         return Response.json(
           { error: "DOGEUB could not reach its API server. Please try again shortly." },
